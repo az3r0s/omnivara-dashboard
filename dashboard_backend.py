@@ -201,16 +201,46 @@ class DashboardDatabase:
             )
         ''')
         
-        # User preferences
+        # Discord users table
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS discord_users (
+                discord_id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                discriminator TEXT,
+                avatar TEXT,
+                email TEXT,
+                access_token TEXT,
+                refresh_token TEXT,
+                token_expires_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_login TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
+        # MT5 account linking table
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS mt5_account_links (
+                link_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                discord_id TEXT NOT NULL,
+                mt5_account_id TEXT NOT NULL,
+                account_name TEXT,
+                broker TEXT DEFAULT 'Vantage',
+                linked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                is_primary INTEGER DEFAULT 0,
+                FOREIGN KEY (discord_id) REFERENCES discord_users(discord_id),
+                FOREIGN KEY (mt5_account_id) REFERENCES trader_stats(account_id),
+                UNIQUE(discord_id, mt5_account_id)
+            )
+        ''')
+        
+        # User preferences (now linked to Discord account)
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS user_preferences (
-                account_id TEXT PRIMARY KEY,
-                is_public INTEGER DEFAULT 1,
-                show_username INTEGER DEFAULT 0,
-                display_name TEXT,
+                discord_id TEXT PRIMARY KEY,
                 theme TEXT DEFAULT 'dark',
                 notifications_enabled INTEGER DEFAULT 1,
-                FOREIGN KEY (account_id) REFERENCES trader_stats(account_id)
+                default_mt5_account TEXT,
+                FOREIGN KEY (discord_id) REFERENCES discord_users(discord_id)
             )
         ''')
         
@@ -1107,10 +1137,352 @@ def run_historical_backtest():
             "message": str(e)
         }), 500
 
-# Gunicorn entry point
-app = dashboard_app
+# ==================== DISCORD OAUTH ENDPOINTS ====================
+
+@dashboard_app.route('/auth/discord/login')
+def discord_login():
+    """Redirect user to Discord OAuth"""
+    oauth_url = f"{DISCORD_OAUTH_URL}?client_id={DISCORD_CLIENT_ID}&redirect_uri={DISCORD_REDIRECT_URI}&response_type=code&scope=identify%20email"
+    return jsonify({'auth_url': oauth_url})
+
+@dashboard_app.route('/auth/discord/callback')
+def discord_callback():
+    """Handle Discord OAuth callback"""
+    try:
+        code = request.args.get('code')
+        if not code:
+            return jsonify({'status': 'error', 'message': 'No authorization code provided'}), 400
+        
+        # Exchange code for access token
+        token_data = {
+            'client_id': DISCORD_CLIENT_ID,
+            'client_secret': DISCORD_CLIENT_SECRET,
+            'grant_type': 'authorization_code',
+            'code': code,
+            'redirect_uri': DISCORD_REDIRECT_URI
+        }
+        
+        token_response = requests.post(DISCORD_TOKEN_URL, data=token_data, headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        token_json = token_response.json()
+        
+        if 'access_token' not in token_json:
+            logger.error(f"Discord OAuth error: {token_json}")
+            return jsonify({'status': 'error', 'message': 'Failed to obtain access token'}), 400
+        
+        access_token = token_json['access_token']
+        refresh_token = token_json.get('refresh_token')
+        expires_in = token_json.get('expires_in', 604800)  # Default 7 days
+        
+        # Get user info
+        headers = {'Authorization': f'Bearer {access_token}'}
+        user_response = requests.get(f'{DISCORD_API_URL}/users/@me', headers=headers)
+        user_data = user_response.json()
+        
+        if 'id' not in user_data:
+            logger.error(f"Failed to fetch Discord user: {user_data}")
+            return jsonify({'status': 'error', 'message': 'Failed to fetch user data'}), 400
+        
+        # Store/update user in database
+        discord_id = user_data['id']
+        username = user_data['username']
+        discriminator = user_data.get('discriminator', '0')
+        avatar = user_data.get('avatar')
+        email = user_data.get('email')
+        
+        token_expires_at = datetime.now() + timedelta(seconds=expires_in)
+        
+        conn = sqlite3.connect(DASHBOARD_DB)
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            INSERT INTO discord_users (discord_id, username, discriminator, avatar, email, access_token, refresh_token, token_expires_at, last_login)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(discord_id) DO UPDATE SET
+                username=excluded.username,
+                discriminator=excluded.discriminator,
+                avatar=excluded.avatar,
+                email=excluded.email,
+                access_token=excluded.access_token,
+                refresh_token=excluded.refresh_token,
+                token_expires_at=excluded.token_expires_at,
+                last_login=excluded.last_login
+        ''', (discord_id, username, discriminator, avatar, email, access_token, refresh_token, token_expires_at, datetime.now()))
+        
+        conn.commit()
+        conn.close()
+        
+        logger.info(f"✅ Discord user logged in: {username} ({discord_id})")
+        
+        # Return success with user data and session token (you can create a JWT here)
+        return jsonify({
+            'status': 'success',
+            'user': {
+                'discord_id': discord_id,
+                'username': username,
+                'discriminator': discriminator,
+                'avatar': f"https://cdn.discordapp.com/avatars/{discord_id}/{avatar}.png" if avatar else None,
+                'email': email
+            },
+            'session_token': access_token  # In production, generate a JWT instead
+        })
+        
+    except Exception as e:
+        logger.error(f"Error in Discord OAuth callback: {e}", exc_info=True)
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@dashboard_app.route('/api/user/me')
+def get_current_user():
+    """Get current logged-in user info"""
+    try:
+        # Extract session token from Authorization header
+        auth_header = request.headers.get('Authorization')
+        if not auth_header or not auth_header.startswith('Bearer '):
+            return jsonify({'status': 'error', 'message': 'No authorization token provided'}), 401
+        
+        token = auth_header.split(' ')[1]
+        
+        # Find user by access token
+        conn = sqlite3.connect(DASHBOARD_DB)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        
+        cursor.execute('SELECT * FROM discord_users WHERE access_token = ?', (token,))
+        user = cursor.fetchone()
+        conn.close()
+        
+        if not user:
+            return jsonify({'status': 'error', 'message': 'Invalid or expired token'}), 401
+        
+        # Get linked MT5 accounts
+        conn = sqlite3.connect(DASHBOARD_DB)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        
+        cursor.execute('''
+            SELECT mt5_account_id, account_name, broker, linked_at, is_primary
+            FROM mt5_account_links
+            WHERE discord_id = ?
+            ORDER BY is_primary DESC, linked_at DESC
+        ''', (user['discord_id'],))
+        
+        linked_accounts = [dict(row) for row in cursor.fetchall()]
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'user': {
+                'discord_id': user['discord_id'],
+                'username': user['username'],
+                'discriminator': user['discriminator'],
+                'avatar': f"https://cdn.discordapp.com/avatars/{user['discord_id']}/{user['avatar']}.png" if user['avatar'] else None,
+                'email': user['email']
+            },
+            'linked_accounts': linked_accounts
+        })
+        
+    except Exception as e:
+        logger.error(f"Error getting current user: {e}", exc_info=True)
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+# ==================== MT5 ACCOUNT LINKING ENDPOINTS ====================
+
+@dashboard_app.route('/api/mt5/link', methods=['POST'])
+def link_mt5_account():
+    """Link an MT5 account to Discord user"""
+    try:
+        # Extract session token
+        auth_header = request.headers.get('Authorization')
+        if not auth_header or not auth_header.startswith('Bearer '):
+            return jsonify({'status': 'error', 'message': 'No authorization token provided'}), 401
+        
+        token = auth_header.split(' ')[1]
+        
+        # Find user by token
+        conn = sqlite3.connect(DASHBOARD_DB)
+        cursor = conn.cursor()
+        cursor.execute('SELECT discord_id FROM discord_users WHERE access_token = ?', (token,))
+        user = cursor.fetchone()
+        
+        if not user:
+            conn.close()
+            return jsonify({'status': 'error', 'message': 'Invalid or expired token'}), 401
+        
+        discord_id = user[0]
+        
+        # Get request data
+        data = request.json
+        mt5_account_id = data.get('mt5_account_id')
+        account_name = data.get('account_name', '')
+        broker = data.get('broker', 'Vantage')
+        is_primary = data.get('is_primary', False)
+        
+        if not mt5_account_id:
+            conn.close()
+            return jsonify({'status': 'error', 'message': 'MT5 account ID is required'}), 400
+        
+        # If setting as primary, unset other primary accounts
+        if is_primary:
+            cursor.execute('UPDATE mt5_account_links SET is_primary = 0 WHERE discord_id = ?', (discord_id,))
+        
+        # Link account
+        cursor.execute('''
+            INSERT INTO mt5_account_links (discord_id, mt5_account_id, account_name, broker, is_primary)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(discord_id, mt5_account_id) DO UPDATE SET
+                account_name=excluded.account_name,
+                broker=excluded.broker,
+                is_primary=excluded.is_primary
+        ''', (discord_id, mt5_account_id, account_name, broker, 1 if is_primary else 0))
+        
+        conn.commit()
+        conn.close()
+        
+        logger.info(f"✅ Linked MT5 account {mt5_account_id} to Discord user {discord_id}")
+        
+        return jsonify({
+            'status': 'success',
+            'message': f'MT5 account {mt5_account_id} linked successfully',
+            'account': {
+                'mt5_account_id': mt5_account_id,
+                'account_name': account_name,
+                'broker': broker,
+                'is_primary': is_primary
+            }
+        })
+        
+    except Exception as e:
+        logger.error(f"Error linking MT5 account: {e}", exc_info=True)
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@dashboard_app.route('/api/mt5/unlink', methods=['POST'])
+def unlink_mt5_account():
+    """Unlink an MT5 account from Discord user"""
+    try:
+        # Extract session token
+        auth_header = request.headers.get('Authorization')
+        if not auth_header or not auth_header.startswith('Bearer '):
+            return jsonify({'status': 'error', 'message': 'No authorization token provided'}), 401
+        
+        token = auth_header.split(' ')[1]
+        
+        # Find user by token
+        conn = sqlite3.connect(DASHBOARD_DB)
+        cursor = conn.cursor()
+        cursor.execute('SELECT discord_id FROM discord_users WHERE access_token = ?', (token,))
+        user = cursor.fetchone()
+        
+        if not user:
+            conn.close()
+            return jsonify({'status': 'error', 'message': 'Invalid or expired token'}), 401
+        
+        discord_id = user[0]
+        
+        # Get request data
+        data = request.json
+        mt5_account_id = data.get('mt5_account_id')
+        
+        if not mt5_account_id:
+            conn.close()
+            return jsonify({'status': 'error', 'message': 'MT5 account ID is required'}), 400
+        
+        # Unlink account
+        cursor.execute('DELETE FROM mt5_account_links WHERE discord_id = ? AND mt5_account_id = ?', (discord_id, mt5_account_id))
+        
+        if cursor.rowcount == 0:
+            conn.close()
+            return jsonify({'status': 'error', 'message': 'Account link not found'}), 404
+        
+        conn.commit()
+        conn.close()
+        
+        logger.info(f"✅ Unlinked MT5 account {mt5_account_id} from Discord user {discord_id}")
+        
+        return jsonify({
+            'status': 'success',
+            'message': f'MT5 account {mt5_account_id} unlinked successfully'
+        })
+        
+    except Exception as e:
+        logger.error(f"Error unlinking MT5 account: {e}", exc_info=True)
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@dashboard_app.route('/api/mt5/accounts')
+def get_linked_accounts():
+    """Get all MT5 accounts linked to current user"""
+    try:
+        # Extract session token
+        auth_header = request.headers.get('Authorization')
+        if not auth_header or not auth_header.startswith('Bearer '):
+            return jsonify({'status': 'error', 'message': 'No authorization token provided'}), 401
+        
+        token = auth_header.split(' ')[1]
+        
+        # Find user by token
+        conn = sqlite3.connect(DASHBOARD_DB)
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        
+        cursor.execute('SELECT discord_id FROM discord_users WHERE access_token = ?', (token,))
+        user = cursor.fetchone()
+        
+        if not user:
+            conn.close()
+            return jsonify({'status': 'error', 'message': 'Invalid or expired token'}), 401
+        
+        discord_id = user['discord_id']
+        
+        # Get linked accounts with stats
+        cursor.execute('''
+            SELECT 
+                l.mt5_account_id,
+                l.account_name,
+                l.broker,
+                l.linked_at,
+                l.is_primary,
+                t.username,
+                t.total_trades,
+                t.win_rate,
+                t.total_profit,
+                t.current_balance
+            FROM mt5_account_links l
+            LEFT JOIN trader_stats t ON l.mt5_account_id = t.account_id
+            WHERE l.discord_id = ?
+            ORDER BY l.is_primary DESC, l.linked_at DESC
+        ''', (discord_id,))
+        
+        accounts = []
+        for row in cursor.fetchall():
+            accounts.append({
+                'mt5_account_id': row['mt5_account_id'],
+                'account_name': row['account_name'],
+                'broker': row['broker'],
+                'linked_at': row['linked_at'],
+                'is_primary': bool(row['is_primary']),
+                'stats': {
+                    'username': row['username'],
+                    'total_trades': row['total_trades'] or 0,
+                    'win_rate': row['win_rate'] or 0,
+                    'total_profit': row['total_profit'] or 0,
+                    'current_balance': row['current_balance'] or 0
+                } if row['username'] else None
+            })
+        
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'accounts': accounts
+        })
+        
+    except Exception as e:
+        logger.error(f"Error getting linked accounts: {e}", exc_info=True)
+        return jsonify({'status': 'error', 'message': str(e)}), 500
 
 if __name__ == '__main__':
-    port = int(os.getenv('DASHBOARD_PORT', 5001))
+    # Initialize database
+    db = DashboardDatabase()
+    
+    # Prefer the platform-provided PORT (e.g. Railway). Fall back to DASHBOARD_PORT or 5001.
+    port = int(os.getenv('PORT', os.getenv('DASHBOARD_PORT', 5001)))
     logger.info(f"Starting Trading Dashboard on port {port}")
     dashboard_app.run(host='0.0.0.0', port=port, debug=True)

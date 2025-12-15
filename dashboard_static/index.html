@@ -14,6 +14,23 @@
             <div class="logo">
                 <h2>📊 Trading Dashboard</h2>
             </div>
+            <!-- User panel: login status and linked MT5 accounts -->
+            <div id="user-panel" class="user-panel" style="margin: 16px 8px; padding: 12px; border-radius: 8px; background: var(--bg-card); border: 1px solid var(--border-color);">
+                <div id="user-info" style="margin-bottom: 8px; color: var(--text-primary); font-size: 0.95rem;">Not signed in</div>
+                <div id="linked-accounts" style="margin-bottom: 8px; font-size: 0.85rem; color: var(--text-secondary);"></div>
+                <div id="auth-actions" style="display:flex; gap:8px;">
+                    <button id="login-btn" class="btn-primary" style="flex:1;">Login with Discord</button>
+                    <button id="logout-btn" class="btn-secondary" style="flex:1; display:none;">Logout</button>
+                </div>
+                <div id="link-form" style="margin-top:10px; display:none; gap:6px;">
+                    <input id="link-account-id" placeholder="MT5 Account ID" style="width:100%; padding:6px; border-radius:6px; border:1px solid var(--border-color); background:var(--bg-dark); color:var(--text-primary); margin-bottom:6px;">
+                    <input id="link-account-name" placeholder="Account Name (optional)" style="width:100%; padding:6px; border-radius:6px; border:1px solid var(--border-color); background:var(--bg-dark); color:var(--text-primary); margin-bottom:6px;">
+                    <div style="display:flex; gap:8px;">
+                        <button id="link-account-btn" class="btn-primary" style="flex:1;">Link Account</button>
+                        <button id="refresh-links-btn" class="btn-secondary" style="flex:1;">Refresh</button>
+                    </div>
+                </div>
+            </div>
             <nav class="nav-menu">
                 <a href="#" class="nav-item active" data-view="overview">
                     <span class="icon">🏠</span>

@@ -11,6 +11,7 @@ document.addEventListener('DOMContentLoaded', function() {
     initializeBacktestForm();
     loadOverview();
     loadLeaderboard();
+    loadUserPanel();
     
     // Set default dates for backtest (last 30 days)
     const today = new Date();
@@ -20,6 +21,44 @@ document.addEventListener('DOMContentLoaded', function() {
     document.getElementById('backtest-end-date').valueAsDate = today;
     document.getElementById('backtest-start-date').valueAsDate = thirtyDaysAgo;
 });
+
+// Authentication helpers
+function getSessionToken() {
+    return localStorage.getItem('session_token');
+}
+
+async function apiAuthGet(endpoint) {
+    const token = getSessionToken();
+    if (!token) return { status: 'error', message: 'no_token' };
+    try {
+        const resp = await fetch(`${API_BASE}/api/${endpoint}`, {
+            headers: { 'Authorization': `Bearer ${token}` }
+        });
+        return await resp.json();
+    } catch (err) {
+        console.error('Auth GET error', err);
+        return { status: 'error', message: err.message };
+    }
+}
+
+async function apiAuthPost(endpoint, body) {
+    const token = getSessionToken();
+    if (!token) return { status: 'error', message: 'no_token' };
+    try {
+        const resp = await fetch(`${API_BASE}/api/${endpoint}`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${token}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify(body)
+        });
+        return await resp.json();
+    } catch (err) {
+        console.error('Auth POST error', err);
+        return { status: 'error', message: err.message };
+    }
+}
 
 // Navigation
 function initializeNavigation() {
@@ -872,6 +911,113 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     }
 });
+
+// ------------------ User panel / Auth ------------------
+async function loadUserPanel() {
+    const userInfoEl = document.getElementById('user-info');
+    const linkedEl = document.getElementById('linked-accounts');
+    const loginBtn = document.getElementById('login-btn');
+    const logoutBtn = document.getElementById('logout-btn');
+    const linkForm = document.getElementById('link-form');
+
+    // Wire buttons
+    loginBtn?.addEventListener('click', () => {
+        // Redirect to login UI which will perform OAuth
+        window.location.href = '/login.html';
+    });
+
+    logoutBtn?.addEventListener('click', () => {
+        localStorage.removeItem('session_token');
+        showNotification('Logged out', 'info');
+        loadUserPanel();
+    });
+
+    document.getElementById('link-account-btn')?.addEventListener('click', async () => {
+        const accountId = document.getElementById('link-account-id').value.trim();
+        const accountName = document.getElementById('link-account-name').value.trim();
+        if (!accountId) {
+            alert('Please enter an MT5 account ID to link');
+            return;
+        }
+        const res = await apiAuthPost('mt5/link', { mt5_account_id: accountId, account_name: accountName });
+        if (res.status === 'success') {
+            showNotification(res.message || 'Account linked', 'success');
+            document.getElementById('link-account-id').value = '';
+            document.getElementById('link-account-name').value = '';
+            await loadUserPanel();
+        } else {
+            showNotification(res.message || 'Failed to link account', 'error');
+        }
+    });
+
+    document.getElementById('refresh-links-btn')?.addEventListener('click', loadUserPanel);
+
+    // If no session token, show login prompt
+    const token = getSessionToken();
+    if (!token) {
+        userInfoEl.textContent = 'Not signed in';
+        linkedEl.innerHTML = '';
+        loginBtn.style.display = '';
+        logoutBtn.style.display = 'none';
+        linkForm.style.display = 'none';
+        return;
+    }
+
+    // Fetch user info
+    const result = await apiAuthGet('user/me');
+    if (!result || result.status !== 'success') {
+        userInfoEl.textContent = 'Session expired or invalid';
+        linkedEl.innerHTML = '';
+        loginBtn.style.display = '';
+        logoutBtn.style.display = 'none';
+        linkForm.style.display = 'none';
+        return;
+    }
+
+    const user = result.user;
+    const accounts = result.linked_accounts || [];
+
+    userInfoEl.innerHTML = `<div style="display:flex; gap:8px; align-items:center;"><img src="${user.avatar || ''}" alt="avatar" style="width:28px;height:28px;border-radius:50%;object-fit:cover;display:${user.avatar ? 'block' : 'none'}"> <strong>${user.username}</strong></div>`;
+
+    // Render linked accounts
+    if (accounts.length === 0) {
+        linkedEl.innerHTML = '<div>No MT5 accounts linked</div>';
+    } else {
+        let html = '<div style="display:flex;flex-direction:column;gap:6px;">';
+        accounts.forEach(a => {
+            html += `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                        <div style="font-size:0.85rem;">
+                            <strong>${a.mt5_account_id}</strong> ${a.account_name ? `- ${a.account_name}` : ''}
+                            <div style="font-size:0.75rem;color:var(--text-secondary);">${a.stats && a.stats.username ? `${a.stats.username} • ${a.stats.total_trades || 0} trades` : ''}</div>
+                        </div>
+                        <div style="display:flex;gap:6px;">
+                            <button class="btn-secondary unlink-btn" data-account="${a.mt5_account_id}">Unlink</button>
+                        </div>
+                     </div>`;
+        });
+        html += '</div>';
+        linkedEl.innerHTML = html;
+
+        // Wire unlink buttons
+        document.querySelectorAll('.unlink-btn').forEach(btn => {
+            btn.addEventListener('click', async (e) => {
+                const acct = e.currentTarget.dataset.account;
+                if (!confirm(`Unlink MT5 account ${acct}?`)) return;
+                const r = await apiAuthPost('mt5/unlink', { mt5_account_id: acct });
+                if (r.status === 'success') {
+                    showNotification(r.message || 'Unlinked', 'success');
+                    await loadUserPanel();
+                } else {
+                    showNotification(r.message || 'Failed to unlink', 'error');
+                }
+            });
+        });
+    }
+
+    loginBtn.style.display = 'none';
+    logoutBtn.style.display = '';
+    linkForm.style.display = '';
+}
 
 // Auto-refresh data every 30 seconds
 setInterval(() => {
